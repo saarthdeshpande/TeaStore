@@ -19,7 +19,7 @@ microservices = []
 hpa_config_file = "hpa_config.yaml"
 locustfile_path = "./locustfile.py"
 locust_venv = "./venv/bin" #~/CLionProjects/microservices-demo/src/loadgenerator/venv/bin"
-frontend_external_ip = "128.110.96.164:30080/"
+frontend_external_ip = "172.31.20.123:30080/"
 
 class LiteralDumper(yaml.SafeDumper):
     pass
@@ -261,6 +261,7 @@ if __name__ == "__main__":
     parser.add_argument("-c", "--cpu", default=False, action='store_true')
     parser.add_argument("-m", "--memory", default=False, action='store_true')
     parser.add_argument("-r", "--realtime", default=False, action='store_true')
+    parser.add_argument("-e", "--erlang", default=False, action='store_true')
     parser.add_argument("-t", "--time", default="10m")
 
     args = parser.parse_args()
@@ -293,7 +294,11 @@ if __name__ == "__main__":
         threads.append(thread)
 
     locustProcess = None
-    flags = f"--autostart -u 100 -r 1 -t {args.time} -d {metric}"
+    if args.erlang is False:
+        flags = "--headless"
+    else:
+        flags = f"--autostart --web-port 8091"
+    flags += f" -u 100 -r 1 -t {args.time} -d {metric}"
     if args.realtime is True:
         flags += " --realtime"
     try:
