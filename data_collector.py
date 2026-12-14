@@ -19,7 +19,10 @@ microservices = []
 hpa_config_file = "hpa_config.yaml"
 locustfile_path = "./locustfile.py"
 locust_venv = "./venv/bin" #~/CLionProjects/microservices-demo/src/loadgenerator/venv/bin"
-frontend_external_ip = "172.31.20.123:30080/"
+frontend_external_ip = subprocess.check_output(
+    "kubectl get nodes -l node-role.kubernetes.io/control-plane "
+    "-o jsonpath='{.items[0].status.addresses[?(@.type==\"InternalIP\")].address}'",
+    shell=True, text=True).strip() + ":30080/"
 
 class LiteralDumper(yaml.SafeDumper):
     pass
