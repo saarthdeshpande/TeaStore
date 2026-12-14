@@ -1,4 +1,5 @@
 import argparse
+import json
 import logging
 import subprocess
 import threading
@@ -16,7 +17,16 @@ logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 # TODO: dynamically get microservice names
 microservices = []
 
-hpa_config_file = "hpa_config.yaml"
+vpa_config_file = "vpa_config.yaml"
+SERVICE_VPA_CONFIG = {
+    "teastore-webui":       {"minCpu": "4000m", "maxCpu": "8000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+    "teastore-image":       {"minCpu": "3000m", "maxCpu": "6000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+    "teastore-persistence": {"minCpu": "2000m", "maxCpu": "4000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+    "teastore-auth":        {"minCpu": "1000m", "maxCpu": "3000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+    "teastore-recommender": {"minCpu": "1000m", "maxCpu": "3000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+    "teastore-registry":    {"minCpu": "250m",  "maxCpu": "1000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+    "teastore-db":          {"minCpu": "1000m", "maxCpu": "3000m", "minMemory": "2Gi", "maxMemory": "4Gi"},
+}
 locustfile_path = "./locustfile.py"
 locust_venv = "./venv/bin" #~/CLionProjects/microservices-demo/src/loadgenerator/venv/bin"
 frontend_external_ip = "172.31.20.123:30080/"
@@ -37,25 +47,16 @@ LiteralDumper.ignore_aliases = lambda *args: True
 
 yaml_width = 4096
 
-def create_hpa_yaml(args):
+def create_vpa_yaml(args):
     global microservices
     DEF_all = {"req": {"cpu": "1000m", "memory": "2Gi"}, "lim": {"cpu": "2000m", "memory": "2Gi"}}
     # Note: teastore-db is MySQL, similar to mongodb, often excluded from HPA or given special limits,
     # but we'll use DEF_all as a default and keep it simple.
     # DEF_db = {"req": {"cpu": "2000m", "memory": "512Mi"}, "lim": {"cpu": "2000m", "memory": "512Mi"}}
 
-    # Build metrics list from args
-    metrics = []
-    if getattr(args, "cpu", False):
-        metrics.append({
-            "type": "Resource",
-            "resource": {"name": "cpu", "target": {"type": "Utilization", "averageUtilization": 90}}
-        })
-    if getattr(args, "memory", False):
-        metrics.append({
-            "type": "Resource",
-            "resource": {"name": "memory", "target": {"type": "Utilization", "averageUtilization": 90}}
-        })
+    # Resources VPA controls, from args
+    controlled = [r for r, on in (("cpu", getattr(args, "cpu", False)),
+                                  ("memory", getattr(args, "memory", False))) if on]
 
     all_configs = []
 
@@ -86,59 +87,44 @@ def create_hpa_yaml(args):
             name = (d.get("metadata") or {}).get("name")
             if name:
                 microservices.append(name)
-    # Add an HPA for Deployments when metrics requested
-    if metrics:
+    # Add a VPA for Deployments when requested
+    if controlled:
         new_docs = []
         for d in docs:
             if isinstance(d, dict) and d.get("kind") == "Deployment":
-                md = d.get("metadata", {}) or {}
-                # 📌 Use the deployment name directly
-                name = md.get("name")
-
-                # Optionally, exclude the database from HPA (like 'mongodb' exclusion)
-                # if name == "teastore-db":
-                #     continue
-
-                if name:
-                    pMin, pMax = 1, 20
-                    new_docs.append({  # Append to new_docs to avoid modifying docs while iterating
-                        "apiVersion": "autoscaling/v2",
-                        "kind": "HorizontalPodAutoscaler",
-                        "metadata": {"name": f"{name}"},  # Use a distinct HPA name
-                        "spec": {
-                            "scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name},
-                            "minReplicas": pMin,
-                            "maxReplicas": pMax,
-                            "metrics": metrics,
-                            # "behavior": {
-                            #     "scaleUp": {
-                            #         "stabilizationWindowSeconds": 300,
-                            #         "policies": [
-                            #             {
-                            #                 "type": "Percent",
-                            #                 "value": 100,
-                            #                 "periodSeconds": 60,
-                            #             }
-                            #         ],
-                            #     },
-                            #     "scaleDown": {
-                            #         "stabilizationWindowSeconds": 300,
-                            #         "policies": [
-                            #             {
-                            #                 "type": "Percent",
-                            #                 "value": 50,
-                            #                 "periodSeconds": 60,
-                            #             }
-                            #         ],
-                            #     },
-                            # },
-                        }
-                    })
-        docs.extend(new_docs)  # Add all new HPAs to the documents list
+                name = (d.get("metadata") or {}).get("name")
+                cfg = SERVICE_VPA_CONFIG.get(name)
+                if not cfg:
+                    logging.warning("No VPA config found for '%s'; skipping.", name)
+                    continue
+                new_docs.append({  # Append to new_docs to avoid modifying docs while iterating
+                    "apiVersion": "autoscaling.k8s.io/v1",
+                    "kind": "VerticalPodAutoscaler",
+                    "metadata": {"name": name},
+                    "spec": {
+                        "targetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": name},
+                        "updatePolicy": {
+                            "updateMode": "InPlaceOrRecreate",
+                            "minReplicas": 1,
+                        },
+                        "resourcePolicy": {
+                            "containerPolicies": [
+                                {
+                                    "containerName": "*",
+                                    "controlledResources": controlled,
+                                    "controlledValues": "RequestsAndLimits",
+                                    "minAllowed": {"cpu": cfg["minCpu"], "memory": cfg["minMemory"]},
+                                    "maxAllowed": {"cpu": cfg["maxCpu"], "memory": cfg["maxMemory"]},
+                                },
+                            ]
+                        },
+                    },
+                })
+        docs.extend(new_docs)  # Add all new VPAs to the documents list
 
     all_configs.extend(docs)
 
-    with open(hpa_config_file, "w") as f:
+    with open(vpa_config_file, "w") as f:
         yaml.dump_all(all_configs, f, default_flow_style=False, Dumper=LiteralDumper, width=yaml_width)
 
     return DEF_all
@@ -147,6 +133,7 @@ def parse_quantity(quantity):
     """
     Parse kubernetes resource quantity to raw value.
     m -> milli (values / 1000)
+    k/M/G -> 1000^n
     Ki -> 1024
     Mi -> 1024^2
     Gi -> 1024^3
@@ -160,6 +147,9 @@ def parse_quantity(quantity):
     
     # Handle limits (bytes)
     multipliers = {
+        'k': 1000,
+        'M': 1000 ** 2,
+        'G': 1000 ** 3,
         'Ki': 1024,
         'Mi': 1024 ** 2,
         'Gi': 1024 ** 3,
@@ -168,72 +158,51 @@ def parse_quantity(quantity):
     
     for suffix, multiplier in multipliers.items():
         if quantity.endswith(suffix):
-            return int(quantity[:-len(suffix)]) * multiplier
+            return int(float(quantity[:-len(suffix)]) * multiplier)
             
     # Plain integer
     return int(quantity)
 
-import re
 
-def get_k8s_metrics(microservice, DEF_all):
-    # 1. Get HPA metadata from text output (single call for age, ref, replicas, thresholds)
-    hpa_cmd = f"kubectl get hpa {microservice} --no-headers"
-    hpa_res = subprocess.run(hpa_cmd, shell=True, capture_output=True, text=True)
-
-    ref, min_pods, max_pods, replicas, age = f"Deployment/{microservice}", -1, -1, 0, "<none>"
-    cpu_target, mem_target = -1, -1
-
-    if hpa_res.returncode == 0 and hpa_res.stdout.strip():
-        parts = hpa_res.stdout.strip().split()
-        # NAME REFERENCE TARGETS... MINPODS MAXPODS REPLICAS AGE
-        ref, min_pods, max_pods, replicas, age = parts[1], parts[-4], parts[-3], parts[-2], parts[-1]
-        # Extract thresholds from targets column(s) — e.g. "10%/90%,20%/80%" or "10%/90% 20%/80%"
-        targets_str = " ".join(parts[2:-4])
-        thresholds = re.findall(r'/(\d+)%', targets_str)
-        cpu_target = thresholds[0] if len(thresholds) >= 1 else -1
-        mem_target = thresholds[1] if len(thresholds) >= 2 else -1
-    else:
-        # No HPA (e.g. COLA is managing replicas) — read from deployment spec                                                                                                                           
-        dep_res = subprocess.run(
-           f"kubectl get deployment {microservice} -o jsonpath='{{.spec.replicas}}'",
-           shell=True, capture_output=True, text=True
-        )
-        if dep_res.returncode == 0 and dep_res.stdout.strip():
-            replicas = dep_res.stdout.strip()
+def to_millicores(quantity):
+    quantity = str(quantity)
+    return float(quantity[:-1]) if quantity.endswith('m') else float(quantity) * 1000
 
 
-    # 2. Get actual usage via kubectl top
-    top_cmd = f"kubectl top pods -l run={microservice} --no-headers"
-    top_res = subprocess.run(top_cmd, shell=True, capture_output=True, text=True)
+def get_k8s_metrics(microservice):
+    age = "<none>"
+    res = subprocess.run(f"kubectl get pods -l run={microservice} -o json",
+                         shell=True, capture_output=True, text=True)
 
-    cpu_sum, mem_sum, pod_count = 0, 0, 0
-    if top_res.returncode == 0 and top_res.stdout.strip():
-        for pod_line in top_res.stdout.strip().split("\n"):
-            p_parts = pod_line.split()
-            if len(p_parts) >= 3:
-                cpu_sum += parse_quantity(p_parts[1])
-                mem_sum += parse_quantity(p_parts[2])
-                pod_count += 1
+    cpu_req, mem_req, req_pods = 0, 0, 0
+    if res.returncode == 0 and res.stdout.strip():
+        for pod in json.loads(res.stdout).get("items", []):
+            if pod.get("status", {}).get("phase") != "Running":
+                continue
+            req_pods += 1
+            # status holds the applied requests (spec may differ during a resize)
+            applied = {cs["name"]: (cs.get("resources") or {}).get("requests")
+                       for cs in pod.get("status", {}).get("containerStatuses", []) or []}
+            for c in pod["spec"]["containers"]:
+                rq = applied.get(c["name"]) or (c.get("resources") or {}).get("requests") or {}
+                cpu_req += to_millicores(rq.get("cpu", 0))
+                mem_req += parse_quantity(rq.get("memory", "0"))
 
-    cpu_avg = (cpu_sum / pod_count) if pod_count > 0 else 0
-    mem_avg = (mem_sum / pod_count) if pod_count > 0 else 0
-    cpu_util = int((cpu_avg / parse_quantity(DEF_all["req"]["cpu"])) * 100)
-    mem_util = int((mem_avg / parse_quantity(DEF_all["req"]["memory"])) * 100)
+    cpu = f"{int(cpu_req / req_pods)}m" if req_pods else "-"
+    mem = f"{int(mem_req / req_pods / 1024 ** 2)}Mi" if req_pods else "-"
+    return f"{microservice} {cpu} {mem} {age}"
 
-    return f"{microservice} {ref} cpu: {cpu_util}%/{cpu_target}% memory: {mem_util}%/{mem_target}% {min_pods} {max_pods} {replicas} {age}"
-
-def record_hpa_numbers(microservice, metric, duration, DEF_all):
+def record_vpa_numbers(microservice, metric, duration):
     start_time = time.time()
     duration_in_seconds = interval_string_to_seconds(duration)
     output_filename = f"{metric}/{microservice}.txt"
 
     try:
         with open(output_filename, "w") as hpa_output_file:
-            # Write labels exactly like HPA output
-            hpa_output_file.write("NAME REFERENCE TARGETS MINPODS MAXPODS REPLICAS AGE\n")
+            hpa_output_file.write("NAME CPU MEM AGE\n")
             while time.time() - start_time < duration_in_seconds:
                 # Use our new function instead of direct subprocess call
-                line = get_k8s_metrics(microservice, DEF_all)
+                line = get_k8s_metrics(microservice)
                 
                 if line:
                     if line.endswith("<none>"):
@@ -251,9 +220,9 @@ def record_hpa_numbers(microservice, metric, duration, DEF_all):
             os.remove(output_filename)
             logging.info(f"Removed empty file for {microservice}")
 
-        logging.info(f"Completed HPA monitoring for {microservice}")
+        logging.info(f"Completed VPA monitoring for {microservice}")
     except Exception as e:
-        logging.error(f"Error monitoring HPA for {microservice}: {str(e)}")
+        logging.error(f"Error monitoring VPA for {microservice}: {str(e)}")
 
 
 if __name__ == "__main__":
@@ -265,7 +234,7 @@ if __name__ == "__main__":
     parser.add_argument("-t", "--time", default="10m")
 
     args = parser.parse_args()
-    DEF_all = create_hpa_yaml(args)
+    create_vpa_yaml(args)
     
     # Always force metric to cpu_memory_ for uniform collection
     metric = "cpu_memory_"
@@ -274,14 +243,14 @@ if __name__ == "__main__":
         logging.warning(f"No metrics specified in args.")
         exit(-1)
 
-    hpaApplyCmd = f"kubectl apply -f {hpa_config_file}"
+    hpaApplyCmd = f"kubectl apply -f {vpa_config_file}"
     hpaApplyProcess = subprocess.Popen(hpaApplyCmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
     print("Applied app config. Sleeping for 240s while resources provisioned.")
     time.sleep(240)
     print("Running locust workload.")
 
-    print("Collecting HPA data.")
+    print("Collecting VPA data.")
     
     # Ensure directory exists
     if not os.path.exists(metric):
@@ -289,7 +258,7 @@ if __name__ == "__main__":
 
     threads = []
     for hpa in microservices:
-        thread = threading.Thread(target=record_hpa_numbers, args=(hpa, metric, args.time, DEF_all))
+        thread = threading.Thread(target=record_vpa_numbers, args=(hpa, metric, args.time))
         # thread.start()
         threads.append(thread)
 
@@ -324,13 +293,19 @@ if __name__ == "__main__":
             logging.info(f"Thread {i + 1}/{len(threads)} completed")
 
         logging.info("Deleting app config.")
-        hpaDeleteCmd = f"kubectl delete -f {hpa_config_file}"
+        hpaDeleteCmd = f"kubectl delete -f {vpa_config_file}"
         hpaDeleteProcess = subprocess.Popen(hpaDeleteCmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
         stdout, stderr = hpaDeleteProcess.communicate()
 
         if hpaDeleteProcess.returncode == 0:
-            logging.info("HPA config deleted successfully")
+            logging.info("VPA config deleted successfully")
         else:
-            logging.error(f"Error deleting HPA config: {stderr}")
+            logging.error(f"Error deleting VPA config: {stderr}")
+
+        # Clear VPA history so it doesn't seed the next run
+        logging.info("Clearing VPA history.")
+        subprocess.run("kubectl delete verticalpodautoscalercheckpoints --all", shell=True)
+        subprocess.run("kubectl -n kube-system rollout restart deploy/vpa-recommender && "
+                       "kubectl -n kube-system rollout status deploy/vpa-recommender --timeout=120s", shell=True)
 

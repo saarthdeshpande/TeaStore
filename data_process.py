@@ -5,7 +5,7 @@
 
 from collections import defaultdict
 from functools import reduce
-from utils import interval_string_to_seconds, parse_hpa_output
+from utils import interval_string_to_seconds, parse_vpa_output, VPA_COLUMNS
 
 import argparse
 import glob
@@ -32,71 +32,26 @@ for metric_folder_name in metric_folders:
             service_name = filename.split('/')[1].split('.')[0]
             with open(filename, 'r') as file:
                 lines = file.readlines()
-                metric_values = []
-                multiple_metric_values = defaultdict(list)
-                thresholds = defaultdict(list)
-                replicas = []
+                columns = defaultdict(list)
                 times = []
 
-                multiple_metrics = metric_folder_name.count('_') > 1
-                if multiple_metrics is True:
-                    metric_names = [name + "_" for name in filter(None, metric_folder_name.split("_"))]
-                n_metrics = len(metric_names)
                 # Parse each line
                 for index, line in enumerate(lines[1:]):  # Skip the header line
                     parts = line.split()
                     if index == 0 and parts[len(parts) - 1].startswith('5'):
                         continue
-                    metric_value, multiple_metric_value, threshold, replica, timestamp = parse_hpa_output(parts, metric_names.copy(), args.version)
-                    multiple_metric_value = {key + "_": value for key, value in multiple_metric_value.items()}
-
-                    for i, metric in enumerate(multiple_metric_value.keys()):
-                        thresholds[metric].append(threshold[i])
-                        multiple_metric_values[metric].append(multiple_metric_value[metric][0])
-
-                    metric_values += metric_value
-                    # thresholds += threshold
-                    replicas.append(replica)
+                    parsed = parse_vpa_output(parts)
+                    if parsed is None:
+                        continue
+                    values, timestamp = parsed
+                    for column in VPA_COLUMNS:
+                        columns[column].append(values[column])
                     times.append(timestamp)
-                if multiple_metrics is True:
-                    metric_keys = []
-                    for metric_number in range(n_metrics):
-                        metric_keys.append(metric_names[metric_number] + service_name)
 
-                    # if a service drops a scaling metric during runtime:
-                    # max_key = max(thresholds, key=lambda k: len(thresholds[k]))
-                    # max_length = len(thresholds[max_key])
-                    max_length = len(replicas)
-                    for threshold_key in thresholds.keys():
-                        current_length = len(thresholds[threshold_key])
-                        if current_length < max_length:
-                            thresholds[threshold_key] += [None] * (max_length - current_length)
-                            multiple_metric_values[threshold_key] += [None] * (max_length - current_length)
-
-                    # if a service has only one scaling metric:
-                    for metric_key in metric_keys:
-                        metric = metric_key.split(service_name)[0]
-                        if metric not in thresholds.keys():
-                            thresholds[metric] = [None] * max_length
-                            multiple_metric_values[metric] = [None] * max_length
-
-                    metric_dict = {}
-                    for index, key in enumerate(metric_keys):
-                        metric_dict[key] = multiple_metric_values[metric_names[index]]
-                        metric_dict[metric_names[index] + service_name + "_scaling_threshold"] = thresholds[metric_names[index]]
-
-                    updated_dict = dict(metric_dict, **{f"replicas_{service_name}": replicas, 'time': times})
-                    df = pd.DataFrame(updated_dict)
-                else:
-                    df = pd.DataFrame({
-                        f"{metric_folder_name + service_name}": metric_values,
-                        f"replicas_{service_name}": replicas,
-                        'time': times
-                    })
-
-                    # Add the scaling threshold column
-                    df[f"{metric_folder_name + service_name}_scaling_threshold"] = thresholds[0]
-                # Display the DataFrame
+                df = pd.DataFrame(dict(
+                    {f"{column}_{service_name}": columns[column] for column in VPA_COLUMNS},
+                    time=times
+                ))
                 dfs[metric_folder_name].append(df)
 
 print("Read successful.")
@@ -341,12 +296,12 @@ def custom_sort_key(x):
 
 combined_microservices_dataframes = {}
 
-print("Merging HPA and RPS dataframes.")
+print("Merging VPA and RPS dataframes.")
 for metric_folder_name in metric_folders:
     combined_microservices_dataframes[metric_folder_name] = merge_dfs(dfs[metric_folder_name]) # timestamps are lexicographically sorted
     combined_microservices_dataframes[metric_folder_name] = combined_microservices_dataframes[metric_folder_name].sort_values('time', key=lambda x: x.map(custom_sort_key))
     combined_microservices_dataframes[metric_folder_name] = combined_microservices_dataframes[metric_folder_name].reset_index(drop=True)
-print("HPA and RPS merge successful.")
+print("VPA and RPS merge successful.")
 
 datasets = {}
 
