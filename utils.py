@@ -15,19 +15,20 @@ def interval_string_to_seconds(input: str) -> int:
         total += amount * multiple
     return total
 
-VPA_COLUMNS = ["cpu_request", "memory_request"]
+VPA_COLUMNS = ["cpu_request", "memory_request", "cpu_usage", "memory_usage"]
 
 def parse_vpa_output(parts):
-    """Parse a "NAME CPU MEM AGE" line from record_vpa_numbers."""
-    if len(parts) != 4:
+    """Parse a "NAME CPU MEM CPU_USAGE MEM_USAGE AGE" line from record_vpa_numbers."""
+    if len(parts) != 6:
         return None
 
-    _, cpu, mem, age = parts
+    _, cpu, mem, cpu_use, mem_use, age = parts
 
     def num(value):
         return None if value == "-" else float(re.sub(r"[A-Za-z]+$", "", value))
 
-    return {"cpu_request": num(cpu), "memory_request": num(mem)}, age
+    return {"cpu_request": num(cpu), "memory_request": num(mem),
+            "cpu_usage": num(cpu_use), "memory_usage": num(mem_use)}, age
 
 def parse_hpa_output(parts, metric_names, version):
     metric_values = []

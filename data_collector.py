@@ -11,11 +11,17 @@ from utils import interval_string_to_seconds
 
 import yaml
 import sys
+from kubernetes import client, config
 
 logging.basicConfig(level=logging.INFO, stream=sys.stdout)
 
 # TODO: dynamically get microservice names
 microservices = []
+
+config.load_kube_config()
+# Shared by all threads, reuse connections
+core_api = client.CoreV1Api()
+metrics_api = client.CustomObjectsApi()
 
 vpa_config_file = "vpa_config.yaml"
 SERVICE_VPA_CONFIG = {
@@ -169,17 +175,23 @@ def parse_quantity(quantity):
 
 def to_millicores(quantity):
     quantity = str(quantity)
-    return float(quantity[:-1]) if quantity.endswith('m') else float(quantity) * 1000
+    scale = {'n': 1e-6, 'u': 1e-3, 'm': 1}.get(quantity[-1])
+    return float(quantity[:-1]) * scale if scale else float(quantity) * 1000
 
 
 def get_k8s_metrics(microservice):
     age = "<none>"
-    res = subprocess.run(f"kubectl get pods -l run={microservice} -o json",
-                         shell=True, capture_output=True, text=True)
+    try:
+        # _preload_content=False: raw JSON, skips building model objects
+        res = core_api.list_namespaced_pod("default", label_selector=f"run={microservice}",
+                                           _preload_content=False, _request_timeout=5).data
+    except Exception as e:
+        logging.warning(f"Could not list pods for {microservice}: {e}")
+        res = None
 
     cpu_req, mem_req, req_pods = 0, 0, 0
-    if res.returncode == 0 and res.stdout.strip():
-        for pod in json.loads(res.stdout).get("items", []):
+    if res:
+        for pod in json.loads(res).get("items", []):
             if pod.get("status", {}).get("phase") != "Running":
                 continue
             req_pods += 1
@@ -193,7 +205,18 @@ def get_k8s_metrics(microservice):
 
     cpu = f"{int(cpu_req / req_pods)}m" if req_pods else "-"
     mem = f"{int(mem_req / req_pods / 1024 ** 2)}Mi" if req_pods else "-"
-    return f"{microservice} {cpu} {mem} {age}"
+
+    try:
+        pods = metrics_api.list_namespaced_custom_object(
+            "metrics.k8s.io", "v1beta1", "default", "pods",
+            label_selector=f"run={microservice}", _request_timeout=5)["items"]
+    except Exception as e:
+        logging.warning(f"No usage metrics for {microservice}: {e}")
+        pods = []
+    usage = [c["usage"] for p in pods for c in p["containers"]]
+    cpu_use = f"{int(sum(to_millicores(u['cpu']) for u in usage) / len(pods))}m" if pods else "-"
+    mem_use = f"{int(sum(parse_quantity(u['memory']) for u in usage) / len(pods) / 1024 ** 2)}Mi" if pods else "-"
+    return f"{microservice} {cpu} {mem} {cpu_use} {mem_use} {age}"
 
 def record_vpa_numbers(microservice, metric, duration):
     start_time = time.time()
@@ -202,7 +225,7 @@ def record_vpa_numbers(microservice, metric, duration):
 
     try:
         with open(output_filename, "w") as hpa_output_file:
-            hpa_output_file.write("NAME CPU MEM AGE\n")
+            hpa_output_file.write("NAME CPU MEM CPU_USAGE MEM_USAGE AGE\n")
             while time.time() - start_time < duration_in_seconds:
                 # Use our new function instead of direct subprocess call
                 line = get_k8s_metrics(microservice)
